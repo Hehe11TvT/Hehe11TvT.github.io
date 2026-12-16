@@ -50,10 +50,13 @@
   'use strict';
 
   var q  = new URLSearchParams(location.search);
-  var num = function(k, d){ var v = parseFloat(q.get(k)); return isFinite(v) && v > 0 ? v : d; };
+  /* 0 视为合法值（vib=0 用于关闭震动） */
+  var num = function(k, d){ var v = parseFloat(q.get(k)); return isFinite(v) && v >= 0 ? v : d; };
 
-  var HZ  = Math.min(num('hz', 18), 60);    /* 每秒白闪次数 */
-  var VIB = Math.min(num('vib', 30), 50);   /* 每秒震动脉冲数；?vib=0 关 */
+  /* hz：每秒翻转次数，默认 24（12 次白光/秒），上限 240；实际速度由屏幕刷新率封顶（每帧最多翻一次） */
+  var HZ  = Math.min(Math.max(num('hz', 24), 1), 240);
+  /* vib：每秒震动脉冲数，默认 10，上限 10，?vib=0 关闭 */
+  var VIB = Math.min(num('vib', 10), 10);
 
   var layer = document.getElementById('flash');
   var root  = document.documentElement;
@@ -66,52 +69,82 @@
     mq.addEventListener ? mq.addEventListener('change', pin) : mq.addListener(pin);
   }
 
-  /* ---------- 闪烁驱动：rAF 定时翻转，无过渡无缓动 ---------- */
+  /* ---------- 闪烁驱动：rAF 每帧检查，无过渡无缓动 ---------- */
   var period = 1000 / HZ;
   var on = false;
-  var next = performance.now();
-  var paint = function(c){
+  var last = performance.now();
+  var acc = 0;
+  var rafId = 0;
+  function paint(c){
     layer.style.backgroundColor = c;
     document.body.style.backgroundColor = c;
     document.documentElement.style.backgroundColor = c;
-  };
+  }
+
+  function flip(){
+    on = !on;
+    paint(on ? '#ffffff' : '#000000');
+  }
 
   function loop(t){
-    if (t >= next){
-      on = !on;
-      paint(on ? '#ffffff' : '#000000');
-      next += period;
-      if (t - next > period * 4) next = t + period;   /* 掉帧后重新对齐，不追帧爆发 */
+    var dt = t - last;
+    last = t;
+    /* 帧间隔过大（挂起/切后台）时丢弃这段时间，不追帧爆发 */
+    if (dt > 0 && dt < 250){
+      acc += dt;
+      if (acc >= period){
+        acc %= period;
+        flip();   /* 每帧最多翻一次，速度上限 = 刷新率 */
+      }
     }
-    requestAnimationFrame(loop);
+    rafId = requestAnimationFrame(loop);
   }
-  paint('#000000');
-  requestAnimationFrame(loop);
 
-  /* 后台切回时 rAF 会暂停，恢复页面立刻续上 */
+  paint('#000000');
+  rafId = requestAnimationFrame(loop);
+
+  /* 后台切回时 rAF 已停，重置计时并只保留一条循环 */
   document.addEventListener('visibilitychange', function(){
-    if (!document.hidden){ next = performance.now(); requestAnimationFrame(loop); }
+    if (document.hidden){
+      if (rafId){ cancelAnimationFrame(rafId); rafId = 0; }
+      if (vibTimer){ clearTimeout(vibTimer); vibTimer = null; }
+      if (navigator.vibrate){ try { navigator.vibrate(0); } catch (e) {} }
+    } else {
+      last = performance.now(); acc = 0;
+      if (!rafId) rafId = requestAnimationFrame(loop);
+      startVibrate();
+    }
   });
 
-  /* ---------- 高频震动 ---------- */
-  var vibTimer = null, vibStarted = false;
-  function startVibrate(){
-    if (VIB <= 0 || !navigator.vibrate || vibStarted) return;
-    var onMs = Math.max(1, Math.round(500 / VIB));
+  /* ---------- 稳定震动 ---------- */
+  /* 浏览器要用户手势后才放行；单次开震不低于 150ms、间隔不低于 50ms；每次只下发 40 项，避开模式长度上限 */
+  var armed = false, vibTimer = null;
+
+  function fireVibrate(){
+    if (VIB <= 0 || !navigator.vibrate) return;
+    var onMs  = Math.max(150, Math.round(1000 / VIB));   /* 开震时长，拉长一点 */
+    var offMs = Math.max(50, Math.round(300 / VIB));     /* 脉冲间隔 */
+    var cycles = 20;
     var seq = [];
-    for (var i = 0; i < 300; i++){ seq.push(onMs, onMs); }
-    var span = 300 * onMs * 2;
+    for (var i = 0; i < cycles; i++){ seq.push(onMs, offMs); }
+    var span = cycles * (onMs + offMs);
 
-    var fire = function(){
-      try { navigator.vibrate(seq); } catch (e) {}
-      vibTimer = setTimeout(fire, Math.max(100, span - 80));   /* 提前补发，避免断点 */
-    };
-    fire();
-    vibStarted = true;
+    var ok = false;
+    try { ok = navigator.vibrate(seq); } catch (e) { ok = false; }
+    if (!ok){
+      /* 被拒绝就稍后重试，不把状态卡死 */
+      vibTimer = setTimeout(fireVibrate, 1000);
+      return;
+    }
+    vibTimer = setTimeout(fireVibrate, Math.max(100, span - 60));
   }
-  startVibrate();
 
-  /* ---------- 全屏：能自动就自动，被拦就等第一次触屏 ---------- */
+  function startVibrate(){
+    if (!armed || VIB <= 0 || !navigator.vibrate || vibTimer) return;
+    fireVibrate();
+  }
+
+  /* ---------- 全屏 ---------- */
   function goFull(){
     var el = root;
     var req = el.requestFullscreen || el.webkitRequestFullscreen || el.mozRequestFullScreen || el.msRequestFullscreen;
@@ -125,9 +158,10 @@
   goFull();
 
   var unlock = function(){
+    armed = true;
     goFull();
     startVibrate();
-    keepAwake();
+    requestLock();
     ['pointerdown','touchstart','keydown','click'].forEach(function(ev){
       window.removeEventListener(ev, unlock, true);
     });
@@ -138,15 +172,14 @@
 
   /* ---------- 常亮，阻熄屏 ---------- */
   var lock = null;
-  function keepAwake(){
+  function requestLock(){
     if (!('wakeLock' in navigator)) return;
-    var ask = function(){
-      navigator.wakeLock.request('screen').then(function(l){ lock = l; }).catch(function(){});
-    };
-    ask();
-    document.addEventListener('visibilitychange', function(){ if (!document.hidden) ask(); });
+    navigator.wakeLock.request('screen').then(function(l){ lock = l; }).catch(function(){});
   }
-  keepAwake();
+  document.addEventListener('visibilitychange', function(){
+    if (!document.hidden) requestLock();
+  });
+  requestLock();
 
   /* ---------- 键盘/手势不产生任何返回、滚动、缩放 ---------- */
   document.addEventListener('keydown', function(e){ e.preventDefault(); }, { passive:false });
